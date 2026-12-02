@@ -9,8 +9,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -36,6 +39,23 @@ public final class LldbEngine implements TraceEngine {
     // exceed IDLE_TIMEOUT_MS and turn a healthy start into a false crash.
     private static final long FIRST_RECORD_TIMEOUT_MS = 20_000;
     private static final int TAIL_LINES = 40;
+
+    /**
+     * Traces currently in flight, mapped to the binary lldb is debugging.
+     *
+     * <p>Without this, quitting the app (or Ctrl-C on the dev server) leaves
+     * lldb and its inferior running: the JVM dies, nothing reaps the child,
+     * and an infinite-loop program keeps a core pegged forever.  See
+     * {@code PITFALLS.md} K5.
+     */
+    private static final Map<Process, Path> LIVE = new ConcurrentHashMap<>();
+
+    static {
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            LIVE.forEach((process, exe) -> killTree(process, exe));
+            LIVE.clear();
+        }, "trace-shutdown"));
+    }
 
     private final Path tracerScript;
 
@@ -94,6 +114,7 @@ public final class LldbEngine implements TraceEngine {
         }
 
         Process process = builder.start();
+        LIVE.put(process, exe);
         AtomicLong lastActivity = new AtomicLong(System.currentTimeMillis());
         // Until the first VIZ record lands we are still paying lldb's cold start,
         // so the idle budget starts out much wider than the steady-state one.
@@ -113,7 +134,7 @@ public final class LldbEngine implements TraceEngine {
                 boolean idle = now - lastActivity.get() > budget;
                 if (idle || now > hardDeadline) {
                     idleKilled.set(true);
-                    killTree(process);
+                    killTree(process, exe);
                     return;
                 }
             }
@@ -146,7 +167,7 @@ public final class LldbEngine implements TraceEngine {
                     }
                     if (looksLikeCrash(line)) {
                         crashSeen = true;
-                        killTree(process);
+                        killTree(process, exe);
                         break;
                     }
                     continue;
@@ -171,8 +192,13 @@ public final class LldbEngine implements TraceEngine {
                 }
             }
         } finally {
-            killTree(process);
-            process.waitFor(2, TimeUnit.SECONDS);
+            LIVE.remove(process);
+            killTree(process, exe);
+            if (!process.waitFor(2, TimeUnit.SECONDS)) {
+                // lldb ignored SIGKILL (rare) — try the tree once more so the
+                // inferior cannot survive its parent.
+                killTree(process, exe);
+            }
         }
 
         if (crashSeen || looksLikeCrash(String.join("\n", tail))) {
@@ -204,9 +230,63 @@ public final class LldbEngine implements TraceEngine {
                 || text.contains("0xc0000409");  // 栈缓冲溢出
     }
 
-    private static void killTree(Process process) {
-        process.descendants().forEach(ProcessHandle::destroyForcibly);
+    private static void killTree(Process process, Path exe) {
+        if (process == null) {
+            return;
+        }
+        // Snapshot first: descendants() is a lazy walk over a live tree, and
+        // killing members while walking can skip the ones behind them.
+        List<ProcessHandle> tree = new ArrayList<>();
+        try {
+            process.descendants().forEach(tree::add);
+        } catch (RuntimeException ignored) {
+            // The process died mid-walk; the parent kill below still runs.
+        }
+        for (int i = tree.size() - 1; i >= 0; i--) {
+            tree.get(i).destroyForcibly();
+        }
         process.destroyForcibly();
+        killRunBinary(exe);
+    }
+
+    /**
+     * Kills anything still running the compiled program of this run.
+     *
+     * <p>This is the case that actually leaked: lldb dies first, the inferior
+     * is re-parented to launchd, and {@code descendants()} of a dead process
+     * is empty — so the tree walk alone cannot reach it.  The executable path
+     * is unique per run ({@code ~/.cppviz/runs/<id>/a.out}), so a command-line
+     * scan finds the orphan even after its parent is gone.  Returns without
+     * sleeping when there is nothing to do, so a clean run pays microseconds
+     * rather than a fixed delay.
+     */
+    private static void killRunBinary(Path exe) {
+        if (exe == null) {
+            return;
+        }
+        String needle = exe.toAbsolutePath().toString();
+        for (int pass = 0; pass < 2; pass++) {
+            boolean found = false;
+            try {
+                for (ProcessHandle handle : (Iterable<ProcessHandle>) ProcessHandle.allProcesses()::iterator) {
+                    if (handle.info().commandLine().orElse("").contains(needle)) {
+                        handle.destroyForcibly();
+                        found = true;
+                    }
+                }
+            } catch (RuntimeException inaccessible) {
+                return;
+            }
+            if (!found) {
+                return;
+            }
+            try {
+                Thread.sleep(80);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     private static int intField(String payload, String field, int fallback) {

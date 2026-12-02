@@ -9,7 +9,7 @@
 | K2 | 只给用户源文件行建断点，**绝不给头文件建断点** | STL 支持成立的前提 |
 | K3 | 断点回调 `return False` = 不停下、自动继续 | 比 Java 侧循环发 `next` 快一个量级 |
 | K4 | 必须 `settings set target.output-path <file>` 隔离 `printf` | 否则程序输出污染 JSONL |
-| K5 | 杀 lldb 要杀**进程树**（`ProcessHandle.descendants()`） | 否则死循环的 inferior 残留 |
+| K5 | 杀 lldb 要杀**进程树**，且必须按 exe 路径兜底扫描 + 注册 shutdown hook | 否则死循环的 inferior 残留（v1.1.3 已修，见 DEVLOG T-13） |
 | K6 | macOS 类型名带 `std::__1::` 前缀 + allocator 模板参数，需归一化成 `vector<int>` | libc++ |
 | K7 | 本机**没有 JDK、没有 Maven** | 只需 JDK，Maven 已砍（D6） |
 | K8 | LLDB 约 1–3 ms/步：5000 步 ≈ 5–15s，2 万步 ≈ 20–60s | 别把默认值设成 2 万 |

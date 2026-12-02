@@ -56,3 +56,15 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: artifacts/**/*
+          body: |
+            ## 修复：lldb 残留进程（K5）
+
+            退出应用或追踪超时后，调试器启动的被调试程序可能被重新挂到 launchd 下继续空转，
+            长期占满一个 CPU 核心。本次修复三层兜底：
+
+            - 杀 lldb 前先对子进程树做快照，按深度倒序 `SIGKILL`；
+            - 按本次运行的 `a.out` 唯一路径扫描兜底，捕获"父进程已死、被 launchd 收养"的孤儿；
+            - 新增 JVM shutdown hook，关闭应用 / Ctrl-C 时先清理在跑的追踪。
+
+            **验证**：旧版在追踪中 `kill -TERM` 服务端会残留 `lldb` + `a.out` 两个进程；
+            新版残留 0。`smoke.sh` 新增回归项并通过。

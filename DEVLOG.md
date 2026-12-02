@@ -4,8 +4,8 @@
 > 历史日志在 `logs/`，坑的全文在 `docs/PITFALLS.md`，数据契约在 `docs/TRACE_SCHEMA.md`。
 
 - 项目根：`cppviz/`
-- 版本：v2.7.1（2026-11-25，修打包版 tracer 路径带空格导致 0 步 + 发布 v1.1.1）
-- 最后验证：`./smoke.sh` → **PASS**（2026-11-25 10:58，P1 完成后复测）；Windows `tools/verify-win.ps1` → **ALL PASS**（2026-11-25 17:00）
+- 版本：v2.7.2（2026-12-03，修 lldb/inferior 进程泄漏 + 发布 v1.1.3）
+- 最后验证：`./smoke.sh` → **PASS**（2026-12-03 00:40，含新增 K5 残留回归项）
 
 ---
 
@@ -164,6 +164,23 @@ meta 里记 `srcUsed` 便于排查。实测 `/tmp` 源码：断点 4、步数 4�
 ---
 
 ## 5. 下一步（按顺序，一单一件事）
+
+### T-13 修复 lldb 残留 inferior ✅ 已完成（2026-12-03，v1.1.3）
+- **现象**：机器上一个 `a.out` 连续 7 天 14 小时打满一个核，父进程已是 launchd（K5 的活样本）。
+  用户温度常年 78°C、热点 95°C（MacBook Air，无风扇）。
+- **真因**：旧 `killTree` 只做 `process.descendants().forEach(destroyForcibly)`。
+  一是这个流是惰性遍历，边杀边遍历会漏；二是**父进程（lldb）先死时 `descendants()` 直接为空**，
+  已被 launchd 收养的 inferior 永远够不着。而 Java 进程退出时不会回收子进程，关掉应用就漏一个。
+- **修法**（`LldbEngine`）：
+  1. 先把 `descendants()` 收进 `List` 快照，倒序（深的先杀）再杀父进程；
+  2. 按本次运行的 exe 路径（`~/.cppviz/runs/<id>/a.out`，每次唯一）扫描 `allProcesses()`
+     兜底，专门抓"父进程已死、被 launchd 收养"的孤儿；无匹配时立即返回，干净运行不多花时间；
+  3. 新增 JVM shutdown hook，持 `LIVE` 表跟踪在跑的 lldb，关应用/Ctrl-C 时先杀树再退出。
+- **复现与验收**：
+  - 旧版：追踪中 `kill -TERM` 服务端 → 残留 `lldb` + `a.out` 两个进程（实测）
+  - 新版：同样操作 → 残留 0
+  - `smoke.sh` 新增回归项「no leaked lldb/inferior after truncation」，全量 **PASS**
+- **发布**：v1.1.3（附带 `PITFALLS.md` K5 的修法登记）
 
 ### T-1 修 B1 ✅ 已完成（2026-11-24）
 - 真根因不是"少个 global"：守卫表按帧序号 depth 记账，递归压栈时旧帧 depth 全部 +1，

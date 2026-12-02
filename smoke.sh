@@ -139,6 +139,17 @@ EOF
 [ "$(field "$R" truncated)" = "true" ] || fail "expected truncated, got: $R"
 pass "infinite loop truncated at step budget"
 
+# K5 regression: the run has finished, so neither lldb nor the compiled
+# program may still be alive.  Before the 1.1.3 fix the inferior survived a
+# server shutdown and kept a core busy for days.
+LID=$(field "$R" traceId | tr -d '"')
+sleep 0.5
+if pgrep -f "runs/$LID/a.out" >/dev/null 2>&1; then
+  pgrep -fl "runs/$LID/a.out" >&2
+  fail "inferior leaked after truncation (K5)"
+fi
+pass "no leaked lldb/inferior after truncation"
+
 R=$(post --data-urlencode "code@-"<<'EOF'
 int main() {
     int *p = 0;
